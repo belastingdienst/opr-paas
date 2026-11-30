@@ -11,12 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"maps"
+	"slices"
 
 	"github.com/belastingdienst/opr-paas-cli/v2/pkg/crypt"
+	"github.com/belastingdienst/opr-paas/v5/internal/decrypt"
 	"github.com/belastingdienst/opr-paas/v5/internal/logging"
 	"github.com/belastingdienst/opr-paas/v5/pkg/fields"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/belastingdienst/opr-paas/v5/internal/config"
@@ -77,7 +78,7 @@ func (s *Service) Generate(_ctx context.Context, params fields.ElementMap) ([]fi
 		return nil, err
 	}
 	var keys crypt.PrivateKeys
-	keys, err = getCryptKeys(ctx, s.kclient, myConfig)
+	keys, err = decrypt.PrivateKeys(ctx, s.kclient, myConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -105,31 +106,14 @@ func (s *Service) Generate(_ctx context.Context, params fields.ElementMap) ([]fi
 	return results, nil
 }
 
-// getCrypt builds and returns a crypt (or error)
-func getCryptKeys(
-	ctx context.Context,
-	k8sClient client.Client,
-	conf v1alpha2.PaasConfig,
-) (crypt.PrivateKeys, error) {
-	decryptRes := &corev1.Secret{}
-	if err := k8sClient.Get(ctx, types.NamespacedName{
-		Name:      conf.Spec.DecryptKeysSecret.Name,
-		Namespace: conf.Spec.DecryptKeysSecret.Namespace,
-	}, decryptRes); err != nil {
-		return nil, fmt.Errorf("could not retrieve decryption secret: %w", err)
-	}
-
-	return crypt.NewPrivateKeysFromSecretData(decryptRes.Data)
-}
-
 // getCryptFunc builds a crypt and creates a func that accepts a string and returns a decrypted value (or error)
 func getCryptFunc(
 	keys crypt.PrivateKeys,
 	paasName string,
 ) (func(string) (string, error), error) {
-	rsa, err := crypt.NewCryptFromKeys(keys, "", paasName)
+	rsa, err := decrypt.NewCrypt(keys, paasName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create crypt instance: %w", err)
+		return nil, err
 	}
 	return func(secret string) (string, error) {
 		d, decryptErr := rsa.Decrypt(secret)
@@ -160,7 +144,7 @@ func capElementsFromPaas(
 		logger.Error().AnErr("error", err).Msg("templating custom fields failed")
 		return nil, err
 	}
-	logger.Debug().Str("paas", paas.Name).Any("templated", templatedElements).Msg("after templating")
+	logger.Debug().Strs("templated_keys", elementKeys(templatedElements)).Msg("after templating")
 
 	capability, exists := paas.Spec.Capabilities[capName]
 	if !exists {
@@ -168,14 +152,18 @@ func capElementsFromPaas(
 		return nil, nil
 	}
 
+	// Non-strict: values are validated (control characters, validation regex), but fields that are no longer
+	// configured are dropped instead of failing. An invalid value fails the whole request on purpose: on a
+	// generator error ArgoCD keeps the existing Applications, whereas skipping this Paas would make the
+	// ApplicationSet controller delete its Application (and, by default, its resources).
 	capElements, err := capability.CapExtraFields(paasConfig.Spec.Capabilities[capName].CustomFields, false)
 	if err != nil {
 		logger.Error().AnErr("error", err).Msg("getting capability custom fields failed")
 		return nil, err
 	}
-	logger.Debug().Str("paas", paas.Name).Any("cap.elements", capElements).Msg("after getting cap. elements")
+	logger.Debug().Strs("cap_element_keys", elementKeys(capElements)).Msg("after getting cap. elements")
 	elements = templatedElements.Merge(capElements)
-	logger.Debug().Str("paas", paas.Name).Any("merged", templatedElements).Msg("after merge with cap elements")
+	logger.Debug().Strs("merged_keys", elementKeys(elements)).Msg("after merge with cap elements")
 
 	for name, tpl := range paasConfig.Spec.Templating.GenericCapabilityFields {
 		result, templateErr := templater.TemplateToMap(name, tpl)
@@ -184,14 +172,20 @@ func capElementsFromPaas(
 			return nil, fmt.Errorf("failed to run template %s", tpl)
 		}
 		values := result.AsElementMap()
-		logger.Debug().Str("paas", paas.Name).Str("field", name).Any("generic", values).Msg("generic cap field")
+		logger.Debug().Str("field", name).Strs("generic_keys", elementKeys(values)).Msg("generic cap field")
 		elements = elements.Merge(values)
 	}
-	logger.Debug().Str("paas", paas.Name).Any("merged", templatedElements).Msg("after merge with generic templates")
+	logger.Debug().Strs("merged_keys", elementKeys(elements)).Msg("after merge with generic templates")
 
 	elements["paas"] = paas.Name
-	logger.Debug().Str("paas", paas.Name).Int("num_elements", len(elements)).Msg("returning elements")
+	logger.Debug().Int("num_elements", len(elements)).Msg("returning elements")
 	return elements, nil
+}
+
+// elementKeys returns the sorted keys of an ElementMap. Use it for logging instead of the map itself:
+// element values can hold sensitive data, e.g. plaintext from decryptPaasSecret.
+func elementKeys(elements fields.ElementMap) []string {
+	return slices.Sorted(maps.Keys(elements))
 }
 
 func applyCustomFieldTemplates(

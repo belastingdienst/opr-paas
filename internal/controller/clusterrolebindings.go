@@ -9,6 +9,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -137,6 +139,26 @@ func updateClusterRoleBindingForRemovedSA(
 	return changed
 }
 
+// exactNamespaceRegex returns a regex that only matches the namespace with exactly this name.
+// Names are always escaped: e.g. a `.` in a name must not match any character.
+func exactNamespaceRegex(nsName string) *regexp.Regexp {
+	return regexp.MustCompile("^" + regexp.QuoteMeta(nsName) + "$")
+}
+
+// capNamespaceRegex returns a regex that only matches the namespace of capability capName in Paas paasName.
+func capNamespaceRegex(paasName string, capName string) *regexp.Regexp {
+	return exactNamespaceRegex(utils.Join(paasName, capName))
+}
+
+// paasCapNamespacesRegex returns a regex that matches the namespaces of the given capabilities of Paas paasName.
+func paasCapNamespacesRegex(paasName string, capNames []string) *regexp.Regexp {
+	quoted := make([]string, len(capNames))
+	for i, capName := range capNames {
+		quoted[i] = regexp.QuoteMeta(capName)
+	}
+	return regexp.MustCompile("^" + regexp.QuoteMeta(paasName) + "-(" + strings.Join(quoted, "|") + ")$")
+}
+
 func addOrUpdateCrb(
 	ctx context.Context,
 	crb *rbac.ClusterRoleBinding,
@@ -153,7 +175,7 @@ func addOrUpdateCrb(
 			}
 			logger.Info().Msgf("sa %s in ns %s already added to crb %v", sa, nsName, crbName)
 		} else {
-			nsRe := *regexp.MustCompile(fmt.Sprintf("^%s$", nsName))
+			nsRe := *exactNamespaceRegex(nsName)
 			if isRemoved := updateClusterRoleBindingForRemovedSA(crb, nsRe, sa); isRemoved {
 				logger.Info().Msgf("deleting sa %s for ns %s from crb %s", sa, nsName, crbName)
 				changed = true
@@ -185,13 +207,17 @@ func (r *PaasReconciler) reconcileClusterRoleBinding(
 	permissions := capConfig.ExtraPermissions.AsConfigRolesSas(capability.ExtraPermissions)
 	permissions.Merge(capConfig.DefaultPermissions.AsConfigRolesSas(true))
 	for role, sas := range permissions {
-		if crb, err = r.getClusterRoleBinding(ctx, role); err != nil {
-			return err
-		}
-		if addOrUpdateCrb(ctx, crb, nsName, sas) {
-			if err = r.updateClusterRoleBinding(ctx, crb); err != nil {
+		err = retryOnCrbConflict(func() error {
+			if crb, err = r.getClusterRoleBinding(ctx, role); err != nil {
 				return err
 			}
+			if addOrUpdateCrb(ctx, crb, nsName, sas) {
+				return r.updateClusterRoleBinding(ctx, crb)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 
@@ -326,20 +352,31 @@ func (r *PaasReconciler) finalizeClusterRoleBinding(
 	nsRegularExpression regexp.Regexp,
 ) error {
 	ctx, logger := logging.GetLogComponent(ctx, logging.ControllerClusterRoleBindingsComponent)
-	crb, err := r.getClusterRoleBinding(ctx, role)
-	if err != nil {
-		return err
-	}
-	logger.Info().Msgf("subjects before update: %s", strings.Join(subjectsFromCrb(*crb), ", "))
-	changed := updateClusterRoleBindingForRemovedSA(crb,
-		nsRegularExpression, "")
-	logger.Info().Msgf("subjects after update: %s", strings.Join(subjectsFromCrb(*crb), ", "))
-	if !changed {
-		logger.Info().Msg("no changes")
-		return nil
-	}
-	logger.Info().Msgf("updating rolebinding %s after cleaning SA's for '%s'", role, nsRegularExpression.String())
-	return r.updateClusterRoleBinding(ctx, crb)
+	return retryOnCrbConflict(func() error {
+		crb, err := r.getClusterRoleBinding(ctx, role)
+		if err != nil {
+			return err
+		}
+		logger.Info().Msgf("subjects before update: %s", strings.Join(subjectsFromCrb(*crb), ", "))
+		changed := updateClusterRoleBindingForRemovedSA(crb,
+			nsRegularExpression, "")
+		logger.Info().Msgf("subjects after update: %s", strings.Join(subjectsFromCrb(*crb), ", "))
+		if !changed {
+			logger.Info().Msg("no changes")
+			return nil
+		}
+		logger.Info().Msgf("updating rolebinding %s after cleaning SA's for '%s'", role, nsRegularExpression.String())
+		return r.updateClusterRoleBinding(ctx, crb)
+	})
+}
+
+// retryOnCrbConflict runs fn, which should get, modify and write a ClusterRoleBinding, and runs it again when the
+// write fails because the ClusterRoleBinding was changed or created in the meantime. ClusterRoleBindings are shared
+// by all Paases with the same capability, so concurrent changes are expected.
+func retryOnCrbConflict(fn func() error) error {
+	return retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return errors.IsConflict(err) || errors.IsAlreadyExists(err)
+	}, fn)
 }
 
 func (r *PaasReconciler) finalizeCapClusterRoleBindings(ctx context.Context, paas *v1alpha2.Paas) error {
@@ -348,7 +385,7 @@ func (r *PaasReconciler) finalizeCapClusterRoleBindings(ctx context.Context, paa
 		return err
 	}
 	for capName, capConfig := range myConfig.Spec.Capabilities {
-		nsRE := regexp.MustCompile(fmt.Sprintf("^%s-%s$", paas.Name, capName))
+		nsRE := capNamespaceRegex(paas.Name, capName)
 		if _, isDefined := paas.Spec.Capabilities[capName]; isDefined {
 			continue
 		}
@@ -378,12 +415,20 @@ func (r *PaasReconciler) finalizePaasClusterRoleBindings(
 		return err
 	}
 	var capRoles []string
-	for _, capConfig := range myConfig.Spec.Capabilities {
+	capNames := map[string]bool{}
+	for capName, capConfig := range myConfig.Spec.Capabilities {
+		capNames[capName] = true
 		capRoles = append(capRoles, capConfig.ExtraPermissions.Roles()...)
 		capRoles = append(capRoles, capConfig.DefaultPermissions.Roles()...)
 	}
+	for capName := range paas.Spec.Capabilities {
+		capNames[capName] = true
+	}
+	// Only capability namespaces of this Paas have ServiceAccounts in ClusterRoleBindings. Match exactly those,
+	// and not every namespace starting with "<paas>-": that would also match namespaces of another Paas whose
+	// name starts with the name of this Paas (e.g. `team` vs `team-x`).
+	re := paasCapNamespacesRegex(paas.Name, slices.Sorted(maps.Keys(capNames)))
 	for _, role := range capRoles {
-		re := regexp.MustCompile(fmt.Sprintf("^%s-", paas.Name))
 		err = r.finalizeClusterRoleBinding(ctx, role, *re)
 		if err != nil {
 			return err

@@ -18,6 +18,7 @@ import (
 	"github.com/belastingdienst/opr-paas-cli/v2/pkg/crypt"
 	"github.com/belastingdienst/opr-paas/v5/api/v1alpha2"
 	"github.com/belastingdienst/opr-paas/v5/internal/config"
+	"github.com/belastingdienst/opr-paas/v5/internal/decrypt"
 	"github.com/belastingdienst/opr-paas/v5/internal/logging"
 	"github.com/belastingdienst/opr-paas/v5/internal/utils"
 	"github.com/belastingdienst/opr-paas/v5/pkg/quota"
@@ -25,7 +26,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -68,13 +68,15 @@ func (v *PaasCustomValidator) ValidateCreate(ctx context.Context, paas *v1alpha2
 	ctx = context.WithValue(ctx, config.ContextKeyPaasConfig, myConfig)
 	logger.Info().Msg("starting validation webhook for creation")
 
-	return v.validate(ctx, paas)
+	// Name collisions are only checked on creation: Paas names are immutable, and checking on update would
+	// block all changes to Paases that already collide.
+	return v.validate(ctx, paas, validatePaasNameCollisions, validateGroupNameCollisions(nil))
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type Paas.
 func (v *PaasCustomValidator) ValidateUpdate(
 	ctx context.Context,
-	_, nPaas *v1alpha2.Paas,
+	oPaas, nPaas *v1alpha2.Paas,
 ) (admission.Warnings, error) {
 	ctx, logger := logging.SetWebhookLogger(ctx, nPaas)
 	if nPaas.GetDeletionTimestamp() != nil {
@@ -89,7 +91,7 @@ func (v *PaasCustomValidator) ValidateUpdate(
 	}
 	// Updates context to include paasConfig
 	ctx = context.WithValue(ctx, config.ContextKeyPaasConfig, myConfig)
-	return v.validate(ctx, nPaas)
+	return v.validate(ctx, nPaas, validateGroupNameCollisions(oPaas))
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type Paas.
@@ -109,7 +111,11 @@ type paasSpecValidator func(
 	*v1alpha2.Paas,
 ) ([]*field.Error, error)
 
-func (v *PaasCustomValidator) validate(ctx context.Context, paas *v1alpha2.Paas) (admission.Warnings, error) {
+func (v *PaasCustomValidator) validate(
+	ctx context.Context,
+	paas *v1alpha2.Paas,
+	extraValidators ...paasSpecValidator,
+) (admission.Warnings, error) {
 	var allErrs field.ErrorList
 	var warnings []string
 	ctx, logger := logging.GetLogComponent(ctx, logging.WebhookPaasComponentV2)
@@ -122,7 +128,7 @@ func (v *PaasCustomValidator) validate(ctx context.Context, paas *v1alpha2.Paas)
 		return nil, apierrors.NewInternalError(errors.New("uninitialized PaasConfig"))
 	}
 
-	for _, val := range []paasSpecValidator{
+	for _, val := range append([]paasSpecValidator{
 		validatePaasName,
 		validatePaasRequestor,
 		validateCaps,
@@ -134,7 +140,7 @@ func (v *PaasCustomValidator) validate(ctx context.Context, paas *v1alpha2.Paas)
 		validatePaasNamespaceGroups,
 		validateAppNamespaceQuota,
 		validateSubmittedQuotaAgainstMaxAllowed,
-	} {
+	}, extraValidators...) {
 		if errs, validationErr := val(ctx, v.client, conf, paas); validationErr != nil {
 			return nil, apierrors.NewInternalError(validationErr)
 		} else if errs != nil {
@@ -225,7 +231,7 @@ func validateCaps(
 ) ([]*field.Error, error) {
 	var errs []*field.Error
 
-	rsa, err := getCryptInstance(ctx, k8sClient, conf, paas.Name)
+	rsa, err := decrypt.ForPaas(ctx, k8sClient, conf, paas.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +306,101 @@ func validatePaasName(
 	}
 
 	return errs, nil
+}
+
+// validatePaasNameCollisions returns an error when the name of the new Paas, followed by a dash, is a prefix of the
+// name of an existing Paas, or the other way around. All namespaces of a Paas are named `<paas name>-<suffix>`, so
+// e.g. Paas `team` with namespace `x-prod` and Paas `team-x` with namespace `prod` would both claim `team-x-prod`.
+// Two different Paas names can only produce the same namespace name in this situation.
+func validatePaasNameCollisions(
+	ctx context.Context,
+	k8sClient client.Client,
+	_ v1alpha2.PaasConfig,
+	paas *v1alpha2.Paas,
+) ([]*field.Error, error) {
+	var paasList v1alpha2.PaasList
+	if err := k8sClient.List(ctx, &paasList); err != nil {
+		return nil, fmt.Errorf("could not list existing Paases: %w", err)
+	}
+	var errs []*field.Error
+	for _, existing := range paasList.Items {
+		if existing.Name == paas.Name {
+			continue
+		}
+		if strings.HasPrefix(existing.Name, paas.Name+"-") || strings.HasPrefix(paas.Name, existing.Name+"-") {
+			errs = append(errs, field.Invalid(
+				field.NewPath("metadata").Key("name"),
+				paas.Name,
+				fmt.Sprintf("name collides with existing Paas %s: one name followed by a dash is a prefix of the "+
+					"other, so their namespace names could collide", existing.Name),
+			))
+		}
+	}
+	return errs, nil
+}
+
+// validateGroupNameCollisions returns a validator that rejects groups whose OpenShift Group name is already used by
+// another Paas for a different group. Groups with an LDAP query are named after the CN of the query, so e.g.
+// `CN=admins,OU=team-a` and `CN=admins,OU=team-b` would both use Group `admins`, merging the members of two
+// different LDAP groups. Using the same query in multiple Paases is fine: that is the same LDAP group.
+//
+// When oldPaas is set (update), only groups that are new or changed are checked, so existing collisions do not
+// block unrelated changes to a Paas.
+func validateGroupNameCollisions(oldPaas *v1alpha2.Paas) paasSpecValidator {
+	return func(
+		ctx context.Context,
+		k8sClient client.Client,
+		_ v1alpha2.PaasConfig,
+		paas *v1alpha2.Paas,
+	) ([]*field.Error, error) {
+		changedKeys := map[string]bool{}
+		for key, group := range paas.Spec.Groups {
+			if oldPaas != nil {
+				if oldGroup, exists := oldPaas.Spec.Groups[key]; exists && oldGroup.Query == group.Query {
+					continue
+				}
+			}
+			changedKeys[key] = true
+		}
+		if len(changedKeys) == 0 {
+			return nil, nil
+		}
+
+		var paasList v1alpha2.PaasList
+		if err := k8sClient.List(ctx, &paasList); err != nil {
+			return nil, fmt.Errorf("could not list existing Paases: %w", err)
+		}
+		type usage struct{ paas, query string }
+		used := map[string][]usage{}
+		for _, other := range paasList.Items {
+			if other.Name == paas.Name {
+				continue
+			}
+			for key, group := range other.Spec.Groups {
+				name := other.GroupKey2GroupName(key)
+				used[name] = append(used[name], usage{paas: other.Name, query: group.Query})
+			}
+		}
+
+		var errs []*field.Error
+		for key := range changedKeys {
+			groupName := paas.GroupKey2GroupName(key)
+			query := paas.Spec.Groups[key].Query
+			for _, other := range used[groupName] {
+				if query != "" && other.query == query {
+					continue
+				}
+				errs = append(errs, field.Invalid(
+					field.NewPath(pathSpec).Child("groups").Key(key),
+					groupName,
+					fmt.Sprintf("group name %s is already used by Paas %s for a different group",
+						groupName, other.paas),
+				))
+				break
+			}
+		}
+		return errs, nil
+	}
 }
 
 // validatePaasallowedQuotas returns errors if there are quota's with keys that do not meet validations
@@ -479,7 +580,7 @@ func validatePaasSecrets(
 	conf v1alpha2.PaasConfig,
 	paas *v1alpha2.Paas,
 ) ([]*field.Error, error) {
-	rsa, err := getCryptInstance(ctx, k8sClient, conf, paas.Name)
+	rsa, err := decrypt.ForPaas(ctx, k8sClient, conf, paas.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -607,34 +708,6 @@ func (v *PaasCustomValidator) validateExtraPerm(conf v1alpha2.PaasConfig, paas *
 	return warnings
 }
 
-// getCryptInstance returns a crypt based on the provided config and paasName
-func getCryptInstance(
-	ctx context.Context,
-	k8sClient client.Client,
-	conf v1alpha2.PaasConfig,
-	paasName string,
-) (*crypt.Crypt, error) {
-	decryptRes := &corev1.Secret{}
-	if err := k8sClient.Get(ctx, types.NamespacedName{
-		Name:      conf.Spec.DecryptKeysSecret.Name,
-		Namespace: conf.Spec.DecryptKeysSecret.Namespace,
-	}, decryptRes); err != nil {
-		return nil, fmt.Errorf("could not retrieve decryption secret: %w", err)
-	}
-
-	keys, err := crypt.NewPrivateKeysFromSecretData(decryptRes.Data)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse private keys: %w", err)
-	}
-
-	rsa, err := crypt.NewCryptFromKeys(keys, "", paasName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create crypt instance: %w", err)
-	}
-
-	return rsa, nil
-}
-
 // validateSecrets validates a map of Secrets based on a provided rsa
 func validateSecrets(
 	ctx context.Context,
@@ -648,12 +721,12 @@ func validateSecrets(
 		if _, err := rsa.Decrypt(secret); err != nil {
 			logger.Debug().
 				AnErr("error", err).
-				Str("secret", secret).
 				Str("path", basePath.Key(name).String()).
 				Msg("cannot be decrypted")
+			// Do not return the submitted (encrypted) value: the field path identifies the secret.
 			errs = append(errs, field.Invalid(
 				basePath.Key(name),
-				secret,
+				field.OmitValueType{},
 				"cannot be decrypted",
 			))
 		}
