@@ -7,7 +7,7 @@ pygments~=2.21
 pymdown-extensions~=13.1
 
 # Requirements for plugins
-babel~=2.18
+babel~=2.19
 colorama~=0.4
 paginate~=0.5
 regex>=2026.11.19
