@@ -86,8 +86,7 @@ private key that was deployed together with the Paas operator.
 
 ## Web service
 
-The web service exposes a `/v1/encrypt` endpoint that allows a user to encrypt a
-secret using that cluster's private key.
-
-Apart from the encrypt endpoint, some standard endpoints like `/healthz`, `/readyz`,
-`/version` and `/metrics` are exposed.
+The separate [Paas webservice](https://github.com/belastingdienst/opr-paas-webservice)
+encrypts secrets using a public key and can check whether Paas secrets decrypt
+when private keys are configured. Its [API reference](https://github.com/belastingdienst/opr-paas-webservice/blob/main/docs/user-guide/index.md)
+describes the available endpoints.
