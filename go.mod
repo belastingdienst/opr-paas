@@ -3,7 +3,7 @@ module github.com/belastingdienst/opr-paas/v5
 go 1.27.0
 
 require (
-	github.com/belastingdienst/opr-paas-cli/v2 v2.0.6
+	github.com/belastingdienst/opr-paas-cli/v2 v2.0.7
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-logr/zerologr v1.2.3
 	github.com/go-sprout/sprout v1.1.2
@@ -77,7 +77,7 @@ require (
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect
-	github.com/sirupsen/logrus v1.9.4 // indirect
+	github.com/sirupsen/logrus v1.10.2 // indirect
 	github.com/spf13/cast v1.10.0 // indirect
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
