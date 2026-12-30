@@ -48,15 +48,9 @@ Once downloaded, kubectl-paas has two options for encrypting content:
 
 ### Using cURL against the webservice api
 
-!!! example
-
-    ```bash
-    ENDPOINT_URL="https://paas-webservice-paas-system.apps.mycluster.example.com/v1/encrypt"
-    JSONTYPE='Content-Type: application/json'
-    PAAS=tst-tst
-    SECRET=$(awk '{printf "%s\\n", $0}' ~/.ssh/id_rsa)
-    curl -X POST "${ENDPOINT_URL}" -H "${JSONTYPE}" -d '{"paas":"'${PAAS}'","secret":"'${SECRET}'"}'
-    ```
+The separate webservice provides endpoints for encrypting arbitrary text or an
+SSH private key. See its [user guide and API reference](https://github.com/belastingdienst/opr-paas-webservice/blob/main/docs/user-guide/index.md)
+for current request examples and response codes.
 
 ### Other options
 

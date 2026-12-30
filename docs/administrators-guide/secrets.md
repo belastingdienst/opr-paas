@@ -70,31 +70,11 @@ For more info, please refer to [user docs on Secrets](../user-guide/02_secrets.m
 
 ### Running the webservice
 
-Another option is to run the webservice. To enable the webservice enable the webservice manifest:
-
-!!! example
-
-    ```bash
-    cd $(mktemp -d)
-    git clone https://github.com/belastingdienst/opr-paas.git
-    cd opr-paas/manifests/default && \
-    kustomize edit set image controller="ghcr.io/belastingdienst/opr-paas" && \
-    kustomize edit set image webservice="ghcr.io/belastingdienst/webservice" && \
-    kustomize edit add resource ../webservice && \
-    kustomize build . | kubectl apply -f -
-    ```
-
-After that you can replace the publicKey data in the paas-secrets-publickey ConfigMap,
-k8s changes the mount and the webservice automatically picks up the file changes and uses the new key.
-
-!!! warning "Warning: starting v1.4.0"
-
-    When deploying the webservice, you will be required to add an environment variable
-    called `PAAS_WS_ALLOWED_ORIGINS` in which you either give `*` or one or more
-    CORS related origins, comma separated.
-
-    By default, the webservice will be deployed using `http://www.example.com` as
-    a value. This will not work for you.
+Another option is to run the separate Paas webservice. For deployment, key
+mounts, configuration and security guidance, see the [webservice administrator
+guide](https://github.com/belastingdienst/opr-paas-webservice/blob/main/docs/administrators-guide/index.md).
+The service watches key file changes; during rotation retain the old private keys
+until existing secrets have been re-encrypted.
 
 ### Reencryption
 
